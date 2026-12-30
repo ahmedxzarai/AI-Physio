@@ -1,0 +1,6 @@
+scenario,attempted_reps,counted_reps,mean_form_score,mean_min_knee_angle,mean_asymmetry_deg,mean_trunk_lean_deg
+clean_deep,5,5,96.61,88.28,3.31,20.1
+shallow,5,5,80.73,102.18,5.31,26.1
+asymmetric,5,5,70.22,92.02,23.31,30.1
+fast_trunk_lean,5,5,61.2,94.01,7.31,54.1
+noisy_clean,5,5,91.59,86.56,6.31,24.1

@@ -1,216 +1,185 @@
-# ---------------------------------------------------------------------------
-# Project: AI-Physio | Real-Time Biomechanical Squat Analysis System
-# File:    main.py
-# Author:  AHMED ZARAI
-#
-# Copyright (c) 2026 Ahmed Zarai. All rights reserved.
-# ---------------------------------------------------------------------------
+"""AI-Physio v2: bilateral squat form analytics from webcam or video."""
+from __future__ import annotations
 
-import cv2
-import time
+import argparse
 import csv
 import json
-import statistics
-import sys
-from datetime import datetime
-from typing import List, Dict, Any, Optional
+import os
+import time
+from datetime import datetime, timezone
+from pathlib import Path
+from typing import Any, Dict, Optional
 
-# Internal engine import
+import cv2
+
+from analytics import SquatAnalyzer, compute_frame_metrics
 from pose_module import PoseDetector
 
-# --- System Configuration ---
-# Professional systems use configuration blocks for tunable parameters.
-CONFIG = {
-    "CAMERA_ID": 0,
-    "FRAME_WIDTH": 1280,
-    "FRAME_HEIGHT": 720,
-    "MODEL_PATH": "pose_landmarker.task",
-    # Biomechanical Thresholds
-    "SQUAT_UP_THRESH": 165.0,   # Angle considered "standing straight"
-    "SQUAT_DOWN_THRESH": 90.0,  # Angle considered "full depth"
-    # Landmark Indices (MediaPipe standard)
-    "LM_HIP": 24,
-    "LM_KNEE": 26,
-    "LM_ANKLE": 28
-}
-# ---------------------------
+SKELETON = [(11, 12), (11, 23), (12, 24), (23, 24),
+            (23, 25), (25, 27), (24, 26), (26, 28)]
 
-def main() -> None:
-    """Main execution loop for the AI-Physio system."""
-    
-    # Initialize Video Capture
-    cap = cv2.VideoCapture(CONFIG["CAMERA_ID"])
-    cap.set(cv2.CAP_PROP_FRAME_WIDTH, CONFIG["FRAME_WIDTH"])
-    cap.set(cv2.CAP_PROP_FRAME_HEIGHT, CONFIG["FRAME_HEIGHT"])
 
+def env(name: str, default: str) -> str:
+    return os.getenv(name, default)
+
+
+def parse_args() -> argparse.Namespace:
+    parser = argparse.ArgumentParser(description="AI-Physio v2 squat analytics")
+    parser.add_argument("--camera", type=int, default=int(env("AI_PHYSIO_CAMERA", "0")))
+    parser.add_argument("--video", default=env("AI_PHYSIO_VIDEO", ""),
+                        help="Video file path; overrides camera")
+    parser.add_argument("--model", choices=["lite", "full", "heavy"],
+                        default=env("AI_PHYSIO_MODEL", "full"))
+    parser.add_argument("--model-path", default=env("AI_PHYSIO_MODEL_PATH", ""))
+    parser.add_argument("--no-download", action="store_true",
+                        help="Fail instead of downloading the official model")
+    parser.add_argument("--width", type=int, default=1280)
+    parser.add_argument("--height", type=int, default=720)
+    parser.add_argument("--up-threshold", type=float, default=160.0)
+    parser.add_argument("--down-threshold", type=float, default=105.0)
+    parser.add_argument("--min-visibility", type=float, default=0.5)
+    parser.add_argument("--smoothing", type=float, default=0.35,
+                        help="EMA alpha in (0,1]; lower is smoother")
+    parser.add_argument("--output-dir", default=env("AI_PHYSIO_OUTPUT_DIR", "sessions"))
+    parser.add_argument("--no-window", action="store_true",
+                        help="Process video without displaying a window")
+    return parser.parse_args()
+
+
+def draw_overlay(frame, landmarks, metrics, analyzer: SquatAnalyzer) -> None:
+    height, width = frame.shape[:2]
+    if landmarks:
+        for a, b in SKELETON:
+            pa = (int(landmarks[a]["pixel_x"]), int(landmarks[a]["pixel_y"]))
+            pb = (int(landmarks[b]["pixel_x"]), int(landmarks[b]["pixel_y"]))
+            cv2.line(frame, pa, pb, (80, 220, 255), 3, cv2.LINE_AA)
+        for index in (11, 12, 23, 24, 25, 26, 27, 28):
+            point = (int(landmarks[index]["pixel_x"]), int(landmarks[index]["pixel_y"]))
+            cv2.circle(frame, point, 6, (255, 255, 255), -1, cv2.LINE_AA)
+            cv2.circle(frame, point, 6, (30, 30, 30), 1, cv2.LINE_AA)
+
+    panel_w = min(430, width - 30)
+    overlay = frame.copy()
+    cv2.rectangle(overlay, (15, 15), (15 + panel_w, 245), (18, 22, 30), -1)
+    cv2.addWeighted(overlay, 0.78, frame, 0.22, 0, frame)
+    cv2.rectangle(frame, (15, 15), (15 + panel_w, 245), (80, 220, 255), 2)
+
+    def text(value: str, y: int, scale: float = 0.72,
+             color=(245, 245, 245), thickness: int = 2) -> None:
+        cv2.putText(frame, value, (32, y), cv2.FONT_HERSHEY_SIMPLEX,
+                    scale, color, thickness, cv2.LINE_AA)
+
+    text("AI-PHYSIO v2", 48, 0.9, (80, 220, 255), 2)
+    text(f"REPS  {analyzer.rep_count}    STATE  {analyzer.state}", 84, 0.85)
+    if metrics.valid:
+        text(f"L knee {metrics.left_knee_angle:5.1f}   R knee {metrics.right_knee_angle:5.1f}", 120)
+        text(f"Asymmetry {metrics.knee_asymmetry_deg:4.1f} deg   Trunk {metrics.trunk_lean_deg:4.1f} deg", 152)
+    else:
+        text("Pose not reliable yet", 120, color=(120, 190, 255))
+        text(f"Visibility {metrics.visibility:.2f}", 152)
+    if analyzer.reps:
+        last = analyzer.reps[-1]
+        text(f"Last form {last.form_score:.0f}/100  depth {last.min_knee_angle:.0f} deg", 186,
+             color=(140, 255, 170))
+    else:
+        text("Last form --/100", 186, color=(190, 190, 190))
+    text(metrics.feedback[:48], 220, 0.68, (255, 225, 130))
+    cv2.putText(frame, "q: finish + save", (max(15, width - 210), height - 22),
+                cv2.FONT_HERSHEY_SIMPLEX, 0.65, (230, 230, 230), 2, cv2.LINE_AA)
+
+
+def main() -> int:
+    args = parse_args()
+    source: Any = args.video if args.video else args.camera
+    cap = cv2.VideoCapture(source)
+    if not args.video:
+        cap.set(cv2.CAP_PROP_FRAME_WIDTH, args.width)
+        cap.set(cv2.CAP_PROP_FRAME_HEIGHT, args.height)
     if not cap.isOpened():
-        print(f"CRITICAL ERROR: Cannot access webcam ID {CONFIG['CAMERA_ID']}.")
-        sys.exit(1)
+        print(f"Cannot open source: {source}")
+        return 1
 
-    # Initialize the AI Engine
-    try:
-        detector = PoseDetector(model_path=CONFIG["MODEL_PATH"])
-    except Exception as e:
-        print(f"Failed to initialize AI engine: {e}")
-        sys.exit(1)
-
-    # State Machine Variables
-    squat_count: int = 0
-    squat_state: str = "UP" # Initial state
-    
-    # Session Metadata
-    start_time_abs = time.time()
-    session_id_str = datetime.now().strftime("%Y-%m-%d_%H-%M-%S")
-    session_telemetry: List[Dict[str, Any]] = []
-
-    print(f"\n[System] Session {session_id_str} started.")
-    print("[UI] Press 'q' in the window to terminate session and save data.\n")
+    output_dir = Path(args.output_dir)
+    output_dir.mkdir(parents=True, exist_ok=True)
+    session_id = datetime.now().strftime("%Y-%m-%d_%H-%M-%S")
+    csv_path = output_dir / f"session_{session_id}.csv"
+    json_path = output_dir / f"session_{session_id}.json"
+    analyzer = SquatAnalyzer(up_threshold=args.up_threshold,
+                             down_threshold=args.down_threshold,
+                             smoothing_alpha=args.smoothing)
+    started = time.monotonic()
+    frame_count = 0
+    valid_frames = 0
 
     try:
-        while cap.isOpened():
-            ret, frame = cap.read()
-            if not ret:
-                print("[Warning] Failed to retrieve frame. Exiting.")
-                break
-
-            # --- 1. Process Frame ---
-            timestamp_ms = int((time.time() - start_time_abs) * 1000)
-            detector.detect(frame, timestamp_ms)
-            landmarks = detector.get_landmarks(frame)
-
-            current_session_time = time.time() - start_time_abs
-            current_angle: Optional[float] = None
-
-            # --- 2. Biomechanical Analysis ---
-            if landmarks:
-                # Extract 2D coordinates (ignoring ID at index 0)
-                try:
-                    hip_coords = landmarks[CONFIG["LM_HIP"]][1:]
-                    knee_coords = landmarks[CONFIG["LM_KNEE"]][1:]
-                    ankle_coords = landmarks[CONFIG["LM_ANKLE"]][1:]
-
-                    current_angle = detector.calculate_angle(hip_coords, knee_coords, ankle_coords)
-
-                    # Finite-State Machine (FSM) Logic for rep counting
-                    if current_angle > CONFIG["SQUAT_UP_THRESH"]:
-                        if squat_state == "DOWN":
-                            squat_count += 1
-                            print(f"[Action] Rep completed. Total: {squat_count}")
-                        squat_state = "UP"
-                    elif current_angle < CONFIG["SQUAT_DOWN_THRESH"]:
-                        squat_state = "DOWN"
-                        
-                    # UI: Draw skeletal feedback
-                    draw_biomechanics_ui(frame, knee_coords, current_angle, CONFIG["SQUAT_DOWN_THRESH"])
-
-                except IndexError:
-                    # Handle cases where limbs are temporarily out of frame
-                    pass
-
-            # --- 3. Telemetry Logging ---
-            # Log every frame regardless of detection for complete time-series
-            session_telemetry.append({
-                "timestamp_sec": round(current_session_time, 3),
-                "knee_angle_deg": round(current_angle, 2) if current_angle is not None else None,
-                "fsm_state": squat_state,
-                "cumulative_reps": squat_count
-            })
-
-            # --- 4. General UI Overlay ---
-            draw_dashboard_ui(frame, squat_count, squat_state)
-
-            # --- 5. Display & Exit Check ---
-            cv2.imshow("AI-Physio | Engineering Prototype | Ahmed Zarai", frame)
-            if cv2.waitKey(1) & 0xFF == ord("q"):
-                print("\n[System] Termination signal received.")
-                break
-
+        with PoseDetector(model_path=args.model_path or None, variant=args.model,
+                          download_model=not args.no_download) as detector, \
+                csv_path.open("w", newline="", encoding="utf-8") as handle:
+            writer = csv.DictWriter(handle, fieldnames=[
+                "timestamp_sec", "state", "valid", "visibility",
+                "left_knee_angle", "right_knee_angle", "mean_knee_angle",
+                "smoothed_knee_angle", "knee_asymmetry_deg", "trunk_lean_deg",
+                "reps", "feedback"])
+            writer.writeheader()
+            while True:
+                ok, frame = cap.read()
+                if not ok:
+                    break
+                elapsed = time.monotonic() - started
+                detector.detect(frame, int(elapsed * 1000))
+                landmarks = detector.get_landmarks(frame)
+                metrics = compute_frame_metrics(landmarks, args.min_visibility)
+                completed = analyzer.update(metrics, elapsed)
+                frame_count += 1
+                valid_frames += int(metrics.valid)
+                writer.writerow({
+                    "timestamp_sec": round(elapsed, 3), "state": analyzer.state,
+                    "valid": metrics.valid, "visibility": round(metrics.visibility, 3),
+                    "left_knee_angle": _round(metrics.left_knee_angle),
+                    "right_knee_angle": _round(metrics.right_knee_angle),
+                    "mean_knee_angle": _round(metrics.mean_knee_angle),
+                    "smoothed_knee_angle": _round(analyzer.smoothed_knee_angle),
+                    "knee_asymmetry_deg": _round(metrics.knee_asymmetry_deg),
+                    "trunk_lean_deg": _round(metrics.trunk_lean_deg),
+                    "reps": analyzer.rep_count, "feedback": metrics.feedback,
+                })
+                if completed:
+                    print(f"Rep {completed.rep}: form {completed.form_score:.1f}/100 "
+                          f"({completed.feedback})")
+                draw_overlay(frame, landmarks, metrics, analyzer)
+                if not args.no_window:
+                    cv2.imshow("AI-Physio v2 | Ahmed Zarai", frame)
+                    if cv2.waitKey(1) & 0xFF == ord("q"):
+                        break
     except KeyboardInterrupt:
-        print("\n[System] Session interrupted via keyboard.")
-
+        print("Interrupted; saving session.")
     finally:
-        # Ensure resources are released and data is saved under any circumstance
         cap.release()
         cv2.destroyAllWindows()
-        finalize_session(session_telemetry, session_id_str)
 
-
-def draw_biomechanics_ui(frame, knee_coords, angle, threshold):
-    """Helper to draw on-body angle feedback."""
-    color = (0, 255, 0) # Green (good)
-    if angle < threshold + 10: color = (0, 255, 255) # Yellow (approaching depth)
-    if angle < threshold: color = (0, 0, 255) # Red (at depth)
-
-    cv2.putText(frame, f"{int(angle)} deg", 
-                (knee_coords[0] - 40, knee_coords[1] - 20),
-                cv2.FONT_HERSHEY_SIMPLEX, 0.8, color, 2, cv2.LINE_AA)
-
-def draw_dashboard_ui(frame, count, state):
-    """Helper to draw the main status dashboard."""
-    # Background panel for UI readability
-    cv2.rectangle(frame, (15, 15), (300, 130), (30, 30, 30), -1)
-    cv2.rectangle(frame, (15, 15), (300, 130), (100, 100, 100), 2)
-    
-    # Metrics
-    cv2.putText(frame, f"REPS: {count}", (30, 70),
-                cv2.FONT_HERSHEY_SIMPLEX, 1.2, (255, 255, 0), 3, cv2.LINE_AA)
-    cv2.putText(frame, f"STATE: {state}", (30, 110),
-                cv2.FONT_HERSHEY_SIMPLEX, 0.8, (200, 200, 200), 1, cv2.LINE_AA)
-    
-    # Branding
-    cv2.putText(frame, "AI-Physio Eng. Sys.", (950, 30), 
-                cv2.FONT_HERSHEY_PLAIN, 1, (150, 150, 150), 1, cv2.LINE_AA)
-
-
-def finalize_session(telemetry_data: List[Dict[str, Any]], session_id: str) -> None:
-    """Performs persistent data logging and statistical summarization."""
-    
-    if not telemetry_data:
-        print("[Warning] No telemetry data collected. Skipping log generation.")
-        return
-
-    print("\n--- Finalizing Session Data ---")
-    
-    base_filename = f"session_log_{session_id}"
-    csv_path = f"{base_filename}.csv"
-    json_path = f"{base_filename}.json"
-
-    # 1. Generate Time-Series CSV (for tabular analysis)
-    try:
-        with open(csv_path, mode='w', newline='') as file:
-            writer = csv.DictWriter(file, fieldnames=telemetry_data[0].keys())
-            writer.writeheader()
-            writer.writerows(telemetry_data)
-        print(f"[IO] Time-series raw data saved to: {csv_path}")
-    except IOError as e:
-         print(f"[Error] Failed to write CSV: {e}")
-
-    # 2. Generate Statistical Summary JSON (for application integration)
-    valid_angles = [d["knee_angle_deg"] for d in telemetry_data if d["knee_angle_deg"] is not None]
-    
-    summary_stats = {
+    duration = time.monotonic() - started
+    summary: Dict[str, Any] = {
         "session_id": session_id,
-        "engineer_credit": "Ahmed Zarai",
-        "timestamp_utc": datetime.utcnow().isoformat(),
-        "metrics": {
-            "total_duration_sec": telemetry_data[-1]["timestamp_sec"],
-            "total_valid_reps": telemetry_data[-1]["cumulative_reps"],
-            "biometrics": {
-                "avg_knee_angle": round(statistics.mean(valid_angles), 2) if valid_angles else None,
-                "min_depth_angle": round(min(valid_angles), 2) if valid_angles else None,
-                "max_extension_angle": round(max(valid_angles), 2) if valid_angles else None
-            }
-        }
+        "created_at_utc": datetime.now(timezone.utc).isoformat(),
+        "source": "video" if args.video else f"camera:{args.camera}",
+        "model_variant": args.model,
+        "duration_sec": round(duration, 3),
+        "frames": frame_count,
+        "valid_pose_share": round(valid_frames / frame_count, 4) if frame_count else 0,
+        **analyzer.summary(),
+        "reps": [rep.to_dict() for rep in analyzer.reps],
+        "telemetry_csv": csv_path.name,
     }
+    json_path.write_text(json.dumps(summary, indent=2), encoding="utf-8")
+    print(f"Saved {csv_path} and {json_path}")
+    print(json.dumps({k: summary[k] for k in
+                      ("total_reps", "mean_form_score", "valid_pose_share")}, indent=2))
+    return 0
 
-    try:
-        with open(json_path, "w") as file:
-            json.dump(summary_stats, file, indent=4)
-        print(f"[IO] Statistical summary saved to:   {json_path}")
-        print("-" * 35)
-        print("Session Complete. System shutdown cleanly.")
-    except IOError as e:
-         print(f"[Error] Failed to write JSON: {e}")
+
+def _round(value: Optional[float]) -> Optional[float]:
+    return round(value, 2) if value is not None else None
+
 
 if __name__ == "__main__":
-    main()
+    raise SystemExit(main())
