@@ -1,6 +1,37 @@
+# Secrets and credentials
+.env
+.env.*
+!.env.example
+*.pem
+*.key
+*.p12
+*secret*
+*credential*
+*password*
+*token*
+
+# Python
 __pycache__/
-*.pyc
+*.py[cod]
+.pytest_cache/
+venv/
+.venv/
+env/
+
+# Downloaded models and local sessions
+models/
 *.task
-*.csv
-*.json
+sessions/
+session_*.csv
+session_*.json
+*.log
+
+# Build / editors / OS
+build/
+dist/
+*.egg-info/
+.ipynb_checkpoints/
 .vscode/
+.idea/
+.DS_Store
+Thumbs.db
